@@ -205,6 +205,65 @@ RX_SLOT_OPTIONS = [
 ]
 
 
+def load_demo_meds(base_today: date):
+    """발표 시연용 4종 세트(빨강·노랑·파랑 경고 및 유통기한 7일 포함)를 내 약통에 즉시 세팅합니다."""
+    ts = datetime.now().timestamp()
+    st.session_state.my_meds = [
+        {
+            "id": f"demo_0_록펜정_{ts}",
+            "name": "록펜정",
+            "category": "전문의약품",
+            "company": "시연용 처방의약품",
+            "ingredients": ["록소프로펜"],
+            "expiry": base_today + timedelta(days=7),
+            "efficacy": "소염·진통",
+            "dosage": "1일 2회 아침·저녁 식후 30분 복용",
+            "precautions": "위장관 자극 주의, 다른 소염진통제(NSAIDs)와 중복 복용 금지",
+            "slot": "아침·저녁 식후 30분",
+            "track_adherence": True,
+        },
+        {
+            "id": f"demo_1_탁센연질캡슐_{ts}",
+            "name": "탁센연질캡슐",
+            "category": "일반의약품",
+            "company": "GC녹십자",
+            "ingredients": ["나프록센"],
+            "expiry": base_today + timedelta(days=365),
+            "efficacy": "두통·치통·생리통·근육통 완화",
+            "dosage": "증상 발현 시(필요시) 8~12시간 간격으로 복용",
+            "precautions": "NSAIDs 계열 소염진통제 중복 복용 주의",
+            "slot": "필요시 복용",
+            "track_adherence": False,
+        },
+        {
+            "id": f"demo_2_프로메가오메가3_{ts}",
+            "name": "프로메가 오메가3",
+            "category": "건강기능식품",
+            "company": "종근당건강",
+            "ingredients": ["오메가3", "EPA", "DHA"],
+            "expiry": base_today + timedelta(days=365),
+            "efficacy": "혈중 중성지질 개선·혈행 개선",
+            "dosage": "1일 1회 식후 충분한 물과 함께 섭취",
+            "precautions": "항응고제·소염진통제 복용 시 시간 간격 분리 및 주의 필요",
+            "slot": "아침",
+            "track_adherence": True,
+        },
+        {
+            "id": f"demo_3_정관장홍삼정_{ts}",
+            "name": "정관장 홍삼정",
+            "category": "건강기능식품",
+            "company": "한국인삼공사",
+            "ingredients": ["홍삼", "진세노사이드"],
+            "expiry": base_today + timedelta(days=365),
+            "efficacy": "면역력 증진·피로 개선",
+            "dosage": "1일 1회 섭취",
+            "precautions": "의약품 복용 시간대와 간격을 두고 섭취 권장",
+            "slot": "저녁",
+            "track_adherence": True,
+        },
+    ]
+
+
 # ==========================================================
 # 3. 로컬 DUR 병용금기 CSV 로더 & 성분 사전 구축
 # ==========================================================
@@ -1074,12 +1133,6 @@ SLOT_KEY_ALIASES = {
 
 
 def recalculate_schedule(items, meal_times, eaten_meals, interact_pairs):
-    """
-    items: 정기 복용 일정 항목 리스트
-    meal_times: {"아침": time(8,0), "점심": time(12,30), "저녁": time(19,0), "기상": time(7,30), "취침": time(23,30)}
-    eaten_meals: {"아침": False, "점심": True, "저녁": True}
-    interact_pairs: 상호작용 주의 건기식 제품명 또는 성분명 집합
-    """
     meal_order = ["아침", "점심", "저녁"]
     interact_lower = {str(x).strip().lower() for x in (interact_pairs or set()) if str(x).strip()}
     scheduled = []
@@ -1457,6 +1510,12 @@ if st.session_state.nav_page == "💊 내 약통":
         unsafe_allow_html=True,
     )
 
+    col_demo1, col_demo2 = st.columns([3.4, 1.6])
+    col_demo1.caption("발표 시연용 추천 4종(록펜정 D-7 · 탁센 · 프로메가 오메가3 · 정관장 홍삼정)을 한 번에 담을 수 있어요.")
+    if col_demo2.button("🎬 시연용", key="btn_load_demo", use_container_width=True):
+        load_demo_meds(today)
+        st.rerun()
+
     if total_cnt == 0:
         st.markdown(
             """
@@ -1764,32 +1823,16 @@ elif st.session_state.nav_page == "📅 복용 시간표":
     st.button("📅 맞춤 시간표 생성", type="primary", use_container_width=True)
 
     st.markdown("---")
-    selected_meds = []
-    h_left, h_right = st.columns([3, 1])
-    h_left.markdown("#### 오늘 복용할 약 선택")
 
-    if not st.session_state.my_meds:
-        h_right.markdown("<div style='text-align:right; color:#6B7280; padding-top:6px;'>0개 선택</div>", unsafe_allow_html=True)
-        st.caption("등록된 약이 없어요.")
-    else:
-        for i, m in enumerate(st.session_state.my_meds):
-            m.setdefault("id", f"med_{i}_{m['name']}")
-            if m["category"] == "건강기능식품":
-                m.setdefault("track_adherence", True)
-            ingr_hint = f" · {', '.join(m['ingredients'][:2])}" if m.get("ingredients") else " · 성분 미입력"
-            adh_hint = ""
-            if m["category"] == "건강기능식품":
-                adh_hint = " · 정기복용O" if m.get("track_adherence", True) else " · 정기복용X"
-            if st.checkbox(f"{m['name']} ({m['category']}{adh_hint}{ingr_hint})", value=True, key=f"chk_today_{m['id']}"):
-                selected_meds.append(m)
-        h_right.markdown(
-            f"<div style='text-align:right; color:#4EA898; font-weight:700; padding-top:6px;'>{len(selected_meds)}개 선택</div>",
-            unsafe_allow_html=True,
-        )
+    active_meds = list(st.session_state.my_meds)
+    for i, m in enumerate(active_meds):
+        m.setdefault("id", f"med_{i}_{m['name']}")
+        if m["category"] == "건강기능식품":
+            m.setdefault("track_adherence", True)
 
-    dur_warnings, supp_warnings, shifted_supp_names, missing_ingr_meds = analyze_all_interactions(selected_meds, dur_df, dur_cols)
+    dur_warnings, supp_warnings, shifted_supp_names, missing_ingr_meds = analyze_all_interactions(active_meds, dur_df, dur_cols)
     slots_dict, ai_decisions = generate_ai_schedule(
-        selected_meds, shifted_supp_names, t_wake, t_bf, skip_bf, t_lu, skip_lu, t_dn, skip_dn, t_sleep
+        active_meds, shifted_supp_names, t_wake, t_bf, skip_bf, t_lu, skip_lu, t_dn, skip_dn, t_sleep
     )
 
     regular_items = []
@@ -1826,8 +1869,8 @@ elif st.session_state.nav_page == "📅 복용 시간표":
     db_cnt_label = f"{dur_count:,}개 조합" if dur_count else "512,464개 조합"
     st.caption(f"DUR 자료 기준일 2026-07-31 · {db_cnt_label} · 식약처 건강기능식품 병용 섭취정보 연동")
 
-    if not selected_meds:
-        st.caption("오늘 선택한 약이 없어요.")
+    if not active_meds:
+        st.caption("내 약통에 등록된 약이 없어요. '➕ 약 등록'에서 약이나 영양제를 먼저 등록해 주세요.")
     else:
         if missing_ingr_meds:
             st.warning(
@@ -1915,9 +1958,9 @@ elif st.session_state.nav_page == "📅 복용 시간표":
 
     st.markdown("---")
     st.markdown("#### 🩺 필요시 복용(일반의약품) 기록 & 간격 안내")
-    st.caption("아플 때만 복용하는 약은 순응률에 넣지 않고, 실제 복용 시각 기준으로 다음 복용 가능 시각과 오늘 횟수를 계산합니다.")
+    st.caption("내 약통에 등록된 일반의약품 전체가 표시됩니다. 아플 때만 복용하는 약은 순응률에 넣지 않고, 실제 복용 시각 기준으로 다음 복용 가능 시각과 오늘 횟수를 계산합니다.")
 
-    prn_meds = [m for m in selected_meds if m["category"] == "일반의약품"]
+    prn_meds = [m for m in st.session_state.my_meds if m["category"] == "일반의약품"]
     now_dt = datetime.now()
     today_prn_logs = [
         log for log in st.session_state.prn_logs
@@ -1925,7 +1968,7 @@ elif st.session_state.nav_page == "📅 복용 시간표":
     ]
 
     if not prn_meds:
-        st.info("오늘 선택된 일반의약품이 없어요. (타이레놀·탁센 등 일반의약품을 등록하고 선택하면 기록 버튼이 표시됩니다.)")
+        st.info("내 약통에 등록된 일반의약품이 없어요. (타이레놀·탁센 등 일반의약품을 등록하면 여기에 자동으로 표시됩니다.)")
     else:
         for idx_p, pm in enumerate(prn_meds):
             interval_hr = get_prn_interval_hours(pm)
