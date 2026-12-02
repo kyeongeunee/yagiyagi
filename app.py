@@ -1098,6 +1098,7 @@ def recalculate_schedule(items, meal_times, eaten_meals, interact_pairs):
         orig_mins = anchor_mins + offset
         calc_mins = orig_mins
         logs = list(item.get("logs", []))
+        target_slot = raw_slot
 
         # [재계산 1] 식사 안 함(결식) 처리
         if base_slot in meal_order and base_slot in eaten_meals and not eaten_meals[base_slot]:
@@ -1106,16 +1107,18 @@ def recalculate_schedule(items, meal_times, eaten_meals, interact_pairs):
                 next_meals = [m for m in meal_order[cur_idx + 1 :] if eaten_meals.get(m)]
                 if next_meals:
                     new_slot = next_meals[0]
+                    target_slot = new_slot
                     calc_mins = to_mins(meal_times[new_slot]) + offset
                     logs.append(f"{base_slot} 결식 → {new_slot}({from_mins(calc_mins)}) 자동 이동")
                 else:
-                    logs.append("오늘 남은 식사 없음 (공복 섭취 주의)")
+                    logs.append("⚠️ 오늘 남은 식사 없음 (공복 섭취 주의)")
             else:
                 logs.append("⚠️ 결식 상태: 위장 자극 주의 (처방 시간 유지)")
 
         scheduled.append({
             **item,
-            "base_slot": base_slot,
+            "slot": target_slot,
+            "base_slot": SLOT_KEY_ALIASES.get(target_slot, target_slot),
             "orig_time": from_mins(orig_mins),
             "calc_mins": calc_mins,
             "final_time": from_mins(calc_mins),
@@ -1198,14 +1201,15 @@ def generate_ai_schedule(
         for m in otc_meds:
             ingr_lbl = f" ({', '.join(m['ingredients'][:2])})" if m.get("ingredients") else " (성분 미입력)"
             st_str = str(m.get("slot", "")).strip()
-            if st_str and st_str != "필요시 복용" and st_str in slots and not slots[st_str]["skipped"]:
+            if st_str and st_str != "필요시 복용" and st_str in slots:
                 drug_occupied_slots.add(st_str)
+                skip_warn = " · ⚠️ 결식 상태: 위장 자극 주의" if slots[st_str]["skipped"] else ""
                 slots[st_str]["items"].append(
                     make_schedule_item(
                         med=m,
                         slot_label=st_str,
                         display_time=slots[st_str]["time"],
-                        detail_text=f"[{slots[st_str]['time']} · 필요시] {m['name']}{ingr_lbl} (일반의약품)",
+                        detail_text=f"[{slots[st_str]['time']} · 필요시] {m['name']}{ingr_lbl} (일반의약품){skip_warn}",
                         is_regular=False,
                     )
                 )
@@ -1309,7 +1313,7 @@ def generate_ai_schedule(
                     f"의약품 복용 시간대와 겹치지 않도록 <b>{fallback_slot}({slots[fallback_slot]['time']})</b>으로 이동해 2시간 이상 복용 간격을 확보했어요."
                 )
         else:
-            target_s = orig_slot if not slots[orig_slot]["skipped"] else (safe_slots[0] if safe_slots else "취침 전")
+            target_s = orig_slot
             sep_tag = " ⏱️[의약품과 2시간 이상 간격 유지]" if m["name"] in shifted_supp_names else ""
             reg_tag = "" if is_reg else " · 유통기한/단순섭취"
             reg_candidates.append({
@@ -1346,12 +1350,16 @@ def generate_ai_schedule(
 
     for rc in recalculated_items:
         final_t = rc["final_time"]
+        has_skip_warn = any("결식 상태" in lg or "남은 식사 없음" in lg for lg in rc["logs"])
         if rc["category"] == "전문의약품":
             txt = f"[{final_t} · {rc['tag']}] {rc['name']}{rc['ingr_lbl']} (전문의약품)"
         else:
             txt = f"[{final_t}] {rc['name']}{rc['ingr_lbl']} ({rc['tag']})"
         if rc["logs"]:
             txt += f" · {', '.join(rc['logs'])}"
+            for lg in rc["logs"]:
+                if "결식" in lg or "남은 식사 없음" in lg or "자동 지연" in lg:
+                    ai_decisions.append(f"⏰ <b>시간표 재계산 ({rc['name']}):</b> {lg}")
 
         target_slot_key = rc["slot"] if rc["slot"] in slots else ("아침" if rc["base_slot"] == "아침" else ("점심" if rc["base_slot"] == "점심" else ("저녁" if rc["base_slot"] == "저녁" else ("기상 직후 (공복)" if rc["base_slot"] == "기상" else "취침 전"))))
         slots[target_slot_key]["items"].append({
@@ -1363,12 +1371,13 @@ def generate_ai_schedule(
             "calc_mins": rc["calc_mins"],
             "text": txt,
             "is_regular": rc["is_regular"],
+            "has_skip_warn": has_skip_warn,
         })
 
     for k in slots:
         slots[k]["items"].sort(key=lambda item: item.get("calc_mins", 0))
 
-    return slots, ai_decisions
+    return slots, list(dict.fromkeys(ai_decisions))
 
 
 # ==========================================================
@@ -1786,8 +1795,6 @@ elif st.session_state.nav_page == "📅 복용 시간표":
     regular_items = []
     for label in ["기상 직후 (공복)", "아침", "점심", "저녁", "취침 전"]:
         slot = slots_dict[label]
-        if slot["skipped"]:
-            continue
         for it in slot["items"]:
             if it["is_regular"]:
                 regular_items.append((label, it))
@@ -1857,13 +1864,14 @@ elif st.session_state.nav_page == "📅 복용 시간표":
 
     for label in ["기상 직후 (공복)", "아침", "점심", "저녁", "취침 전"]:
         slot = slots_dict[label]
+        skip_tag = '<span class="badge-warn" style="margin-left:8px;">식사 안 함</span>' if slot["skipped"] else ""
         st.markdown(
             f"""
             <div class="timeline-row">
                 <div class="timeline-dot">{slot['icon']}</div>
                 <div style="width:100%;">
                     <div style="font-size:1.02rem; font-weight:800; color:#111827;">
-                        {label} <span style="font-weight:500; color:#6B7280; font-size:0.9rem; margin-left:6px;">{slot['time']}</span>
+                        {label} <span style="font-weight:500; color:#6B7280; font-size:0.9rem; margin-left:6px;">{slot['time']}</span>{skip_tag}
                     </div>
                 </div>
             </div>
@@ -1871,10 +1879,13 @@ elif st.session_state.nav_page == "📅 복용 시간표":
             unsafe_allow_html=True,
         )
 
-        if slot["skipped"]:
-            st.caption("   식사 안 함 선택")
-        elif slot["items"]:
+        if slot["items"]:
             for idx_it, it in enumerate(slot["items"]):
+                is_warn_box = slot["skipped"] or it.get("has_skip_warn", False)
+                box_bg = "#FEF2F2" if is_warn_box else "#E7F4F1"
+                box_border = "1px solid #FCA5A5" if is_warn_box else "none"
+                box_color = "#991B1B" if is_warn_box else "#1F2937"
+
                 if it["is_regular"]:
                     c_chk, c_lbl = st.columns([1.2, 4.8])
                     checked_val = bool(today_checks.get(it["id"], False))
@@ -1889,7 +1900,7 @@ elif st.session_state.nav_page == "📅 복용 시간표":
 
                     done_style = "text-decoration: line-through; opacity: 0.65;" if new_chk else ""
                     c_lbl.markdown(
-                        f'<div style="background:#E7F4F1; color:#1F2937; padding:7px 11px; border-radius:10px; margin-top:2px; font-size:0.85rem; font-weight:600; {done_style}">💊 {it["text"]}</div>',
+                        f'<div style="background:{box_bg}; border:{box_border}; color:{box_color}; padding:7px 11px; border-radius:10px; margin-top:2px; font-size:0.85rem; font-weight:600; {done_style}">💊 {it["text"]}</div>',
                         unsafe_allow_html=True,
                     )
                 else:
@@ -1897,6 +1908,8 @@ elif st.session_state.nav_page == "📅 복용 시간표":
                         f'<div style="background:#F1F5F9; color:#334155; padding:7px 11px; border-radius:10px; margin:2px 0 4px 0; font-size:0.84rem; font-weight:600;">💊 {it["text"]} (순응률 집계 제외)</div>',
                         unsafe_allow_html=True,
                     )
+        elif slot["skipped"]:
+            st.caption("   식사 안 함 선택 (배정된 약 없음)")
         else:
             st.caption("   배정된 제품이 없어요")
 
