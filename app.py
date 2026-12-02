@@ -1,3 +1,4 @@
+import datetime as dt_mod
 import glob
 import os
 import re
@@ -1041,6 +1042,106 @@ def make_schedule_item(
     }
 
 
+# ==========================================================
+# 5-B. 정수(분) 기반 2단계 시간표 재계산 유틸
+# ==========================================================
+def to_mins(t: dt_mod.time) -> int:
+    return t.hour * 60 + t.minute
+
+
+def from_mins(m: int) -> str:
+    h, mm = divmod(int(m) % 1440, 60)
+    return f"{h:02d}:{mm:02d}"
+
+
+TIMING_OFFSETS = {
+    "식전 30분": -30,
+    "식후 직후": 5,
+    "식후 30분": 30,
+    "공복/기상 직후": 0,
+    "취침 30분 전": -30,
+}
+
+SLOT_KEY_ALIASES = {
+    "기상 직후 (공복)": "기상",
+    "기상": "기상",
+    "아침": "아침",
+    "점심": "점심",
+    "저녁": "저녁",
+    "취침 전": "취침",
+    "취침": "취침",
+}
+
+
+def recalculate_schedule(items, meal_times, eaten_meals, interact_pairs):
+    """
+    items: 정기 복용 일정 항목 리스트
+    meal_times: {"아침": time(8,0), "점심": time(12,30), "저녁": time(19,0), "기상": time(7,30), "취침": time(23,30)}
+    eaten_meals: {"아침": False, "점심": True, "저녁": True}
+    interact_pairs: 상호작용 주의 건기식 제품명 또는 성분명 집합
+    """
+    meal_order = ["아침", "점심", "저녁"]
+    interact_lower = {str(x).strip().lower() for x in (interact_pairs or set()) if str(x).strip()}
+    scheduled = []
+
+    for item in items:
+        raw_slot = item.get("slot", "아침")
+        base_slot = SLOT_KEY_ALIASES.get(raw_slot, raw_slot)
+        timing = item.get("timing", "식후 30분")
+        offset = TIMING_OFFSETS.get(timing, 30)
+
+        if base_slot in meal_times and meal_times[base_slot] is not None:
+            anchor_mins = to_mins(meal_times[base_slot])
+        else:
+            anchor_mins = to_mins(meal_times.get("아침", dt_mod.time(8, 0)))
+
+        orig_mins = anchor_mins + offset
+        calc_mins = orig_mins
+        logs = list(item.get("logs", []))
+
+        # [재계산 1] 식사 안 함(결식) 처리
+        if base_slot in meal_order and base_slot in eaten_meals and not eaten_meals[base_slot]:
+            if item.get("category") == "건강기능식품":
+                cur_idx = meal_order.index(base_slot)
+                next_meals = [m for m in meal_order[cur_idx + 1 :] if eaten_meals.get(m)]
+                if next_meals:
+                    new_slot = next_meals[0]
+                    calc_mins = to_mins(meal_times[new_slot]) + offset
+                    logs.append(f"{base_slot} 결식 → {new_slot}({from_mins(calc_mins)}) 자동 이동")
+                else:
+                    logs.append("오늘 남은 식사 없음 (공복 섭취 주의)")
+            else:
+                logs.append("⚠️ 결식 상태: 위장 자극 주의 (처방 시간 유지)")
+
+        scheduled.append({
+            **item,
+            "base_slot": base_slot,
+            "orig_time": from_mins(orig_mins),
+            "calc_mins": calc_mins,
+            "final_time": from_mins(calc_mins),
+            "logs": logs,
+        })
+
+    scheduled.sort(key=lambda x: x["calc_mins"])
+
+    # [재계산 2] 상호작용 주의 약물과 120분 이내 충돌 시 건기식 자동 시프트
+    med_times = [x["calc_mins"] for x in scheduled if x.get("category") != "건강기능식품"]
+    for x in scheduled:
+        if x.get("category") == "건강기능식품":
+            name_hit = str(x.get("name", "")).strip().lower() in interact_lower
+            ingr_hit = any(str(ing).strip().lower() in interact_lower for ing in x.get("ingredients", []))
+            if name_hit or ingr_hit:
+                for mt in med_times:
+                    if abs(x["calc_mins"] - mt) < 120:
+                        x["calc_mins"] = mt + 120
+                        x["final_time"] = from_mins(x["calc_mins"])
+                        x["logs"].append(f"약물 간섭 회피 → {x['final_time']}로 2시간 자동 지연")
+                        break
+
+    scheduled.sort(key=lambda x: x["calc_mins"])
+    return scheduled
+
+
 def generate_ai_schedule(
     selected_meds: list,
     shifted_supp_names: set,
@@ -1069,6 +1170,7 @@ def generate_ai_schedule(
 
     rx_occupied_slots = set()
     drug_occupied_slots = set()
+    reg_candidates = []
 
     for m in rx_meds:
         s = m.get("slot", "아침 식후 30분")
@@ -1078,15 +1180,19 @@ def generate_ai_schedule(
         for k, exact_t, tag in parsed_targets:
             rx_occupied_slots.add(k)
             drug_occupied_slots.add(k)
-            slots[k]["items"].append(
-                make_schedule_item(
-                    med=m,
-                    slot_label=k,
-                    display_time=exact_t,
-                    detail_text=f"[{exact_t} · {tag}] {m['name']}{ingr_lbl} (전문의약품)",
-                    is_regular=True,
-                )
-            )
+            timing_key = "식후 30분" if "30분" in tag else ("식후 직후" if "직후" in tag else ("식전 30분" if "식전" in tag else ("공복/기상 직후" if "공복" in tag else "취침 30분 전")))
+            reg_candidates.append({
+                "id": f"{m.get('id', m['name'])}__{k}__{exact_t}",
+                "name": m["name"],
+                "category": m["category"],
+                "ingredients": m.get("ingredients", []),
+                "slot": k,
+                "timing": timing_key,
+                "tag": tag,
+                "ingr_lbl": ingr_lbl,
+                "is_regular": True,
+                "logs": [],
+            })
 
     if otc_meds:
         for m in otc_meds:
@@ -1167,15 +1273,18 @@ def generate_ai_schedule(
         if needs_shift:
             if safe_slots:
                 new_slot = safe_slots[0]
-                slots[new_slot]["items"].append(
-                    make_schedule_item(
-                        med=m,
-                        slot_label=new_slot,
-                        display_time=slots[new_slot]["time"],
-                        detail_text=f"[{slots[new_slot]['time']}] {m['name']}{ingr_lbl} 🔄 AI 추천 시간 변경 (기존: {orig_slot})",
-                        is_regular=is_reg,
-                    )
-                )
+                reg_candidates.append({
+                    "id": f"{m.get('id', m['name'])}__{new_slot}__{slots[new_slot]['time']}",
+                    "name": m["name"],
+                    "category": m["category"],
+                    "ingredients": m.get("ingredients", []),
+                    "slot": new_slot,
+                    "timing": "식후 30분" if new_slot in ("아침", "점심", "저녁") else ("공복/기상 직후" if "기상" in new_slot else "취침 30분 전"),
+                    "tag": "AI 시간 변경",
+                    "ingr_lbl": ingr_lbl,
+                    "is_regular": is_reg,
+                    "logs": [f"기존 {orig_slot} → {new_slot} 자동 변경"],
+                })
                 ai_decisions.append(
                     f"🔄 <b>건강기능식품 시간대 자동 변경 ({m['name']}):</b> "
                     f"기존 설정된 <b>{orig_slot}</b> 시간대에 의약품이 배정되어 흡수 간섭·병용 주의를 피하기 위해 "
@@ -1183,15 +1292,18 @@ def generate_ai_schedule(
                 )
             else:
                 fallback_slot = "취침 전" if "취침 전" not in drug_occupied_slots else "기상 직후 (공복)"
-                slots[fallback_slot]["items"].append(
-                    make_schedule_item(
-                        med=m,
-                        slot_label=fallback_slot,
-                        display_time=slots[fallback_slot]["time"],
-                        detail_text=f"[{slots[fallback_slot]['time']} · +2시간 분리] {m['name']}{ingr_lbl} 🔄 AI 시간 분리 (기존: {orig_slot})",
-                        is_regular=is_reg,
-                    )
-                )
+                reg_candidates.append({
+                    "id": f"{m.get('id', m['name'])}__{fallback_slot}__{slots[fallback_slot]['time']}",
+                    "name": m["name"],
+                    "category": m["category"],
+                    "ingredients": m.get("ingredients", []),
+                    "slot": fallback_slot,
+                    "timing": "취침 30분 전" if "취침" in fallback_slot else "공복/기상 직후",
+                    "tag": "+2시간 분리",
+                    "ingr_lbl": ingr_lbl,
+                    "is_regular": is_reg,
+                    "logs": [f"기존 {orig_slot} → {fallback_slot} 분리"],
+                })
                 ai_decisions.append(
                     f"🔄 <b>건강기능식품 2시간 간격 분리 ({m['name']}):</b> "
                     f"의약품 복용 시간대와 겹치지 않도록 <b>{fallback_slot}({slots[fallback_slot]['time']})</b>으로 이동해 2시간 이상 복용 간격을 확보했어요."
@@ -1200,15 +1312,61 @@ def generate_ai_schedule(
             target_s = orig_slot if not slots[orig_slot]["skipped"] else (safe_slots[0] if safe_slots else "취침 전")
             sep_tag = " ⏱️[의약품과 2시간 이상 간격 유지]" if m["name"] in shifted_supp_names else ""
             reg_tag = "" if is_reg else " · 유통기한/단순섭취"
-            slots[target_s]["items"].append(
-                make_schedule_item(
-                    med=m,
-                    slot_label=target_s,
-                    display_time=slots[target_s]["time"],
-                    detail_text=f"[{slots[target_s]['time']}] {m['name']}{ingr_lbl} (건강기능식품{reg_tag}){sep_tag}",
-                    is_regular=is_reg,
-                )
-            )
+            reg_candidates.append({
+                "id": f"{m.get('id', m['name'])}__{target_s}__{slots[target_s]['time']}",
+                "name": m["name"],
+                "category": m["category"],
+                "ingredients": m.get("ingredients", []),
+                "slot": target_s,
+                "timing": "식후 30분" if target_s in ("아침", "점심", "저녁") else ("공복/기상 직후" if "기상" in target_s else "취침 30분 전"),
+                "tag": f"건강기능식품{reg_tag}{sep_tag}",
+                "ingr_lbl": ingr_lbl,
+                "is_regular": is_reg,
+                "logs": [],
+            })
+
+    meal_times = {
+        "기상": t_wake,
+        "아침": t_bf,
+        "점심": t_lu,
+        "저녁": t_dn,
+        "취침": t_sleep,
+    }
+    eaten_meals = {
+        "아침": not skip_bf,
+        "점심": not skip_lu,
+        "저녁": not skip_dn,
+    }
+    recalculated_items = recalculate_schedule(
+        items=reg_candidates,
+        meal_times=meal_times,
+        eaten_meals=eaten_meals,
+        interact_pairs=shifted_supp_names,
+    )
+
+    for rc in recalculated_items:
+        final_t = rc["final_time"]
+        if rc["category"] == "전문의약품":
+            txt = f"[{final_t} · {rc['tag']}] {rc['name']}{rc['ingr_lbl']} (전문의약품)"
+        else:
+            txt = f"[{final_t}] {rc['name']}{rc['ingr_lbl']} ({rc['tag']})"
+        if rc["logs"]:
+            txt += f" · {', '.join(rc['logs'])}"
+
+        target_slot_key = rc["slot"] if rc["slot"] in slots else ("아침" if rc["base_slot"] == "아침" else ("점심" if rc["base_slot"] == "점심" else ("저녁" if rc["base_slot"] == "저녁" else ("기상 직후 (공복)" if rc["base_slot"] == "기상" else "취침 전"))))
+        slots[target_slot_key]["items"].append({
+            "id": rc["id"],
+            "med_name": rc["name"],
+            "category": rc["category"],
+            "ingredients": rc["ingredients"],
+            "time": final_t,
+            "calc_mins": rc["calc_mins"],
+            "text": txt,
+            "is_regular": rc["is_regular"],
+        })
+
+    for k in slots:
+        slots[k]["items"].sort(key=lambda item: item.get("calc_mins", 0))
 
     return slots, ai_decisions
 
