@@ -1789,11 +1789,11 @@ elif st.session_state.nav_page == "➕ 약 등록":
                 st.rerun()
 
 # ==========================================================
-# PAGE 3: 복용 시간표 & 경고
+# PAGE 3: 복용 시간표
 # ==========================================================
 elif st.session_state.nav_page == "📅 복용 시간표":
     st.markdown('<div class="yagiyagi-brand">야기야기</div>', unsafe_allow_html=True)
-    st.markdown('<h1 class="yagiyagi-title">복용 시간표 & 경고</h1>', unsafe_allow_html=True)
+    st.markdown('<h1 class="yagiyagi-title">복용 시간표</h1>', unsafe_allow_html=True)
 
     st.markdown("#### 📅 나의 생활 시간")
 
