@@ -134,6 +134,13 @@ st.markdown(
         box-shadow: 0 4px 14px rgba(15, 23, 42, 0.03);
         margin-bottom: 0.75rem;
     }
+    .prn-card {
+        background: #F8FAFC;
+        border: 1px solid #E2E8F0;
+        border-radius: 16px;
+        padding: 1rem 1.15rem;
+        margin-bottom: 0.75rem;
+    }
     .badge-mint {
         display: inline-block; background: #E6F4F1; color: #2F7E6E;
         font-weight: 700; font-size: 0.75rem; padding: 2px 8px; border-radius: 999px;
@@ -144,6 +151,10 @@ st.markdown(
     }
     .badge-danger {
         display: inline-block; background: #FEE2E2; color: #B91C1C;
+        font-weight: 700; font-size: 0.75rem; padding: 2px 8px; border-radius: 999px;
+    }
+    .badge-gray {
+        display: inline-block; background: #F1F5F9; color: #475569;
         font-weight: 700; font-size: 0.75rem; padding: 2px 8px; border-radius: 999px;
     }
     .timeline-row {
@@ -696,7 +707,6 @@ def search_candidates_by_name(api_key: str, query: str, dur_vocab: list, dur_df:
         seen_labels = set()
         prmsn_found = False
 
-        # 1. 의약품 제품 허가정보08 조회
         for qv in variants[:2]:
             try:
                 pi, st_prmsn, sample_p = query_drug_prmsn(api_key, qv, num_rows=20)
@@ -714,7 +724,6 @@ def search_candidates_by_name(api_key: str, query: str, dur_vocab: list, dur_df:
             if prmsn_found:
                 break
 
-        # 2. e약은요 조회
         for qv in variants:
             try:
                 ei, st_easy, sample_e = query_eyakeunyo(api_key, qv, num_rows=20)
@@ -731,7 +740,6 @@ def search_candidates_by_name(api_key: str, query: str, dur_vocab: list, dur_df:
             if ei and prmsn_found:
                 break
 
-        # 3. 의약품 결과 유무와 관계없이 건강기능식품 API도 함께 조회 (띄어쓰기 포함/제거 변형 시도)
         for qv in hf_queries:
             try:
                 hi, st_hf, sample_h = query_health_food(api_key, qv, num_rows=20)
@@ -852,6 +860,26 @@ MFDS_SUPP_DRUG_DB = [
         "source": "식약처 건강기능식품 종합정보서비스 (의약품 병용 섭취정보)",
     },
 ]
+
+
+def is_regular_adherence_med(med: dict) -> bool:
+    """전문의약품은 정기 복용 대상, 건강기능식품은 사용자가 정기 복용으로 체크한 경우만 순응률 대상."""
+    cat = med.get("category")
+    if cat == "전문의약품":
+        return True
+    if cat == "건강기능식품":
+        return bool(med.get("track_adherence", True))
+    return False
+
+
+def get_prn_interval_hours(med: dict) -> int:
+    """필요시 복용(일반의약품) 성분에 따른 참고 복용 간격(시간)."""
+    combined = " ".join(med.get("ingredients", []) + [med.get("name", "")])
+    if "나프록센" in combined or "탁센" in combined:
+        return 8
+    if any(k in combined for k in ["세티리진", "로라타딘", "펙소페나딘", "클로르페니라민"]):
+        return 12
+    return 4
 
 
 def analyze_all_interactions(med_list: list, dur_df: pd.DataFrame, dur_cols):
@@ -993,6 +1021,25 @@ def parse_rx_slot_detail(slot_str: str, t_bf: time, t_lu: time, t_dn: time, t_wa
     return meals if meals else [("아침", add_minutes(t_bf, offset), tag)]
 
 
+def make_schedule_item(
+    med: dict,
+    slot_label: str,
+    display_time: str,
+    detail_text: str,
+    is_regular: bool,
+):
+    item_id = f"{med.get('id', med['name'])}__{slot_label}__{display_time}"
+    return {
+        "id": item_id,
+        "med_name": med["name"],
+        "category": med["category"],
+        "ingredients": med.get("ingredients", []),
+        "time": display_time,
+        "text": detail_text,
+        "is_regular": is_regular,
+    }
+
+
 def generate_ai_schedule(
     selected_meds: list,
     shifted_supp_names: set,
@@ -1030,7 +1077,15 @@ def generate_ai_schedule(
         for k, exact_t, tag in parsed_targets:
             rx_occupied_slots.add(k)
             drug_occupied_slots.add(k)
-            slots[k]["items"].append(f"[{exact_t} · {tag}] {m['name']}{ingr_lbl} (전문의약품)")
+            slots[k]["items"].append(
+                make_schedule_item(
+                    med=m,
+                    slot_label=k,
+                    display_time=exact_t,
+                    detail_text=f"[{exact_t} · {tag}] {m['name']}{ingr_lbl} (전문의약품)",
+                    is_regular=True,
+                )
+            )
 
     if otc_meds:
         for m in otc_meds:
@@ -1038,7 +1093,15 @@ def generate_ai_schedule(
             st_str = str(m.get("slot", "")).strip()
             if st_str and st_str != "필요시 복용" and st_str in slots and not slots[st_str]["skipped"]:
                 drug_occupied_slots.add(st_str)
-                slots[st_str]["items"].append(f"[{slots[st_str]['time']} · 필요시] {m['name']}{ingr_lbl} (일반의약품)")
+                slots[st_str]["items"].append(
+                    make_schedule_item(
+                        med=m,
+                        slot_label=st_str,
+                        display_time=slots[st_str]["time"],
+                        detail_text=f"[{slots[st_str]['time']} · 필요시] {m['name']}{ingr_lbl} (일반의약품)",
+                        is_regular=False,
+                    )
+                )
             else:
                 api_hint = extract_interval_hint_from_med(m)
                 ingr_join = " ".join(m.get("ingredients", []) + [m["name"]])
@@ -1096,6 +1159,7 @@ def generate_ai_schedule(
         orig_slot = m.get("slot", "아침")
         if orig_slot not in slots:
             orig_slot = "아침"
+        is_reg = is_regular_adherence_med(m)
         ingr_lbl = f" ({', '.join(m['ingredients'][:2])})" if m.get("ingredients") else ""
         needs_shift = (orig_slot in rx_occupied_slots) or (m["name"] in shifted_supp_names and orig_slot in drug_occupied_slots)
 
@@ -1103,7 +1167,13 @@ def generate_ai_schedule(
             if safe_slots:
                 new_slot = safe_slots[0]
                 slots[new_slot]["items"].append(
-                    f"[{slots[new_slot]['time']}] {m['name']}{ingr_lbl} 🔄 AI 추천 시간 변경 (기존: {orig_slot})"
+                    make_schedule_item(
+                        med=m,
+                        slot_label=new_slot,
+                        display_time=slots[new_slot]["time"],
+                        detail_text=f"[{slots[new_slot]['time']}] {m['name']}{ingr_lbl} 🔄 AI 추천 시간 변경 (기존: {orig_slot})",
+                        is_regular=is_reg,
+                    )
                 )
                 ai_decisions.append(
                     f"🔄 <b>건강기능식품 시간대 자동 변경 ({m['name']}):</b> "
@@ -1113,7 +1183,13 @@ def generate_ai_schedule(
             else:
                 fallback_slot = "취침 전" if "취침 전" not in drug_occupied_slots else "기상 직후 (공복)"
                 slots[fallback_slot]["items"].append(
-                    f"[{slots[fallback_slot]['time']} · +2시간 분리] {m['name']}{ingr_lbl} 🔄 AI 시간 분리 (기존: {orig_slot})"
+                    make_schedule_item(
+                        med=m,
+                        slot_label=fallback_slot,
+                        display_time=slots[fallback_slot]["time"],
+                        detail_text=f"[{slots[fallback_slot]['time']} · +2시간 분리] {m['name']}{ingr_lbl} 🔄 AI 시간 분리 (기존: {orig_slot})",
+                        is_regular=is_reg,
+                    )
                 )
                 ai_decisions.append(
                     f"🔄 <b>건강기능식품 2시간 간격 분리 ({m['name']}):</b> "
@@ -1122,7 +1198,16 @@ def generate_ai_schedule(
         else:
             target_s = orig_slot if not slots[orig_slot]["skipped"] else (safe_slots[0] if safe_slots else "취침 전")
             sep_tag = " ⏱️[의약품과 2시간 이상 간격 유지]" if m["name"] in shifted_supp_names else ""
-            slots[target_s]["items"].append(f"[{slots[target_s]['time']}] {m['name']}{ingr_lbl} (건강기능식품){sep_tag}")
+            reg_tag = "" if is_reg else " · 유통기한/단순섭취"
+            slots[target_s]["items"].append(
+                make_schedule_item(
+                    med=m,
+                    slot_label=target_s,
+                    display_time=slots[target_s]["time"],
+                    detail_text=f"[{slots[target_s]['time']}] {m['name']}{ingr_lbl} (건강기능식품{reg_tag}){sep_tag}",
+                    is_regular=is_reg,
+                )
+            )
 
     return slots, ai_decisions
 
@@ -1134,6 +1219,12 @@ if "my_meds" not in st.session_state:
     st.session_state.my_meds = []
 if "nav_page" not in st.session_state:
     st.session_state.nav_page = "💊 내 약통"
+if "adherence_checks" not in st.session_state:
+    # { "YYYY-MM-DD": { item_id: bool } }
+    st.session_state.adherence_checks = {}
+if "prn_logs" not in st.session_state:
+    # list of {"med_name": str, "ingredients": list[str], "taken_at": str (ISO)}
+    st.session_state.prn_logs = []
 
 dur_df, csv_path, dur_cols, dur_count, csv_err = load_dur_csv()
 dur_vocab = build_dur_ingredient_vocab(dur_df, dur_cols)
@@ -1166,6 +1257,9 @@ if selected_nav != st.session_state.nav_page:
     st.rerun()
 
 today = date.today()
+today_str = today.isoformat()
+st.session_state.adherence_checks.setdefault(today_str, {})
+today_checks = st.session_state.adherence_checks[today_str]
 
 # ==========================================================
 # PAGE 1: 내 약통
@@ -1218,6 +1312,12 @@ if st.session_state.nav_page == "💊 내 약통":
             st.rerun()
     else:
         for idx, med in enumerate(st.session_state.my_meds):
+            med.setdefault("id", f"med_{idx}_{med['name']}")
+            if med["category"] == "건강기능식품":
+                med.setdefault("track_adherence", True)
+            else:
+                med.setdefault("track_adherence", med["category"] == "전문의약품")
+
             dday = (med["expiry"] - today).days
             if dday < 0:
                 badge_html = f'<span class="badge-danger">만료됨 (D+{abs(dday)})</span>'
@@ -1226,18 +1326,30 @@ if st.session_state.nav_page == "💊 내 약통":
             else:
                 badge_html = f'<span class="badge-mint">정상 (D-{dday})</span>'
 
+            if med["category"] == "건강기능식품":
+                adh_badge = (
+                    '<span class="badge-mint">정기복용 체크</span>'
+                    if med.get("track_adherence", True)
+                    else '<span class="badge-gray">유통기한·단순섭취</span>'
+                )
+            elif med["category"] == "전문의약품":
+                adh_badge = '<span class="badge-mint">정기복용 체크</span>'
+            else:
+                adh_badge = '<span class="badge-gray">필요시 복용</span>'
+
             ingr_txt = ", ".join(med["ingredients"]) if med.get("ingredients") else "미입력 (DUR 검사 제한)"
             slot_display = "아플 때 / 필요시 복용 (중복·간격 기준 안내)" if med["category"] == "일반의약품" else med["slot"]
             exp_label = "처방·조제 복용 기준일" if med["category"] == "전문의약품" else "유통기한"
+
             with st.container():
                 c_card, c_del = st.columns([5, 1])
                 with c_card:
                     st.markdown(
                         f"""
                         <div class="med-card">
-                            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;">
+                            <div style="display:flex; justify-content:space-between; align-items:center; gap:6px; margin-bottom:6px;">
                                 <span style="font-weight:800; font-size:1.05rem; color:#111827;">{med['name']}</span>
-                                {badge_html}
+                                <div style="display:flex; gap:4px; flex-wrap:wrap;">{adh_badge}{badge_html}</div>
                             </div>
                             <div style="font-size:0.83rem; color:#4B5563; margin-bottom:4px;">
                                 <b>구분:</b> {med['category']} · <b>주성분:</b> {ingr_txt}
@@ -1249,6 +1361,15 @@ if st.session_state.nav_page == "💊 내 약통":
                         """,
                         unsafe_allow_html=True,
                     )
+                    if med["category"] == "건강기능식품":
+                        new_track = st.checkbox(
+                            "시간표에서 정기 복용(순응률 집계)으로 체크하기",
+                            value=bool(med.get("track_adherence", True)),
+                            key=f"box_track_adh_{med['id']}_{idx}",
+                        )
+                        if new_track != med.get("track_adherence", True):
+                            med["track_adherence"] = new_track
+                            st.rerun()
                 with c_del:
                     st.write("")
                     if st.button("삭제", key=f"del_box_{idx}", use_container_width=True):
@@ -1338,16 +1459,24 @@ elif st.session_state.nav_page == "➕ 약 등록":
             key=f"ingr_{chosen_idx}_{info['name']}",
         )
 
+        track_adherence_val = True
         if edit_cat == "일반의약품":
             st.info(
                 "💊 **일반의약품**은 증상 발현 시(필요시) 복용하는 약이에요. "
-                "중복 성분·계열 여부를 검사하고, API 복용법·주의사항과 성분 계열별 참고 간격을 확인해 안내해요."
+                "중복 성분·계열 여부를 검사하고, 시간표 탭에서 「방금 1회 복용 기록」으로 간격·횟수를 관리해요."
             )
             edit_slot = "필요시 복용"
+            track_adherence_val = False
         elif edit_cat == "전문의약품":
             slot_idx = RX_SLOT_OPTIONS.index(info["default_slot"]) if info["default_slot"] in RX_SLOT_OPTIONS else 0
             edit_slot = st.selectbox("처방 복용 시간대 (전문의약품)", RX_SLOT_OPTIONS, index=slot_idx, key=f"slot_rx_{chosen_idx}_{info['name']}")
+            track_adherence_val = True
         else:
+            track_adherence_val = st.checkbox(
+                "정기 복용으로 관리하기 (체크 시 복용 완료 체크 및 순응률 집계에 포함, 해제 시 유통기한 확인용)",
+                value=True,
+                key=f"track_adh_{chosen_idx}_{info['name']}",
+            )
             slot_opts = ["아침", "점심", "저녁", "기상 직후 (공복)", "취침 전"]
             slot_idx = slot_opts.index(info["default_slot"]) if info["default_slot"] in slot_opts else 0
             edit_slot = st.selectbox(
@@ -1362,152 +1491,4 @@ elif st.session_state.nav_page == "➕ 약 등록":
         edit_cau = st.text_input("주의사항", value=info.get("precautions", ""), key=f"cau_{chosen_idx}_{info['name']}")
 
         if st.button("💾 내 약통에 저장하기", type="primary", use_container_width=True):
-            st.session_state.my_meds.append({
-                "name": edit_name.strip() or info["name"],
-                "category": edit_cat,
-                "company": info["company"],
-                "ingredients": [x.strip() for x in edit_ingr.split(",") if x.strip()],
-                "expiry": edit_exp,
-                "efficacy": edit_eff.strip(),
-                "dosage": edit_dos.strip(),
-                "precautions": edit_cau.strip(),
-                "slot": edit_slot,
-            })
-            del st.session_state["search_draft"]
-            st.session_state.nav_page = "💊 내 약통"
-            st.rerun()
-
-# ==========================================================
-# PAGE 3: 복용 시간표 & 경고
-# ==========================================================
-elif st.session_state.nav_page == "📅 복용 시간표":
-    st.markdown('<div class="yagiyagi-brand">야기야기</div>', unsafe_allow_html=True)
-    st.markdown('<h1 class="yagiyagi-title">복용 시간표 & 경고</h1>', unsafe_allow_html=True)
-
-    st.markdown("#### 📅 나의 생활 시간")
-
-    r1_l, r1_r = st.columns([1.2, 2.8])
-    r1_l.markdown("<div style='padding-top:8px; font-weight:600;'>기상시간</div>", unsafe_allow_html=True)
-    t_wake = r1_r.time_input("기상시간", value=time(7, 0), label_visibility="collapsed")
-
-    r2_l, r2_m, r2_r = st.columns([1.2, 1.8, 1.2])
-    r2_l.markdown("<div style='padding-top:8px; font-weight:600;'>아침식사</div>", unsafe_allow_html=True)
-    t_bf = r2_m.time_input("아침식사", value=time(8, 0), label_visibility="collapsed")
-    skip_bf = r2_r.checkbox("식사 안 함", key="skip_bf")
-
-    r3_l, r3_m, r3_r = st.columns([1.2, 1.8, 1.2])
-    r3_l.markdown("<div style='padding-top:8px; font-weight:600;'>점심식사</div>", unsafe_allow_html=True)
-    t_lu = r3_m.time_input("점심식사", value=time(12, 30), label_visibility="collapsed")
-    skip_lu = r3_r.checkbox("식사 안 함", key="skip_lu")
-
-    r4_l, r4_m, r4_r = st.columns([1.2, 1.8, 1.2])
-    r4_l.markdown("<div style='padding-top:8px; font-weight:600;'>저녁식사</div>", unsafe_allow_html=True)
-    t_dn = r4_m.time_input("저녁식사", value=time(18, 30), label_visibility="collapsed")
-    skip_dn = r4_r.checkbox("식사 안 함", key="skip_dn")
-
-    r5_l, r5_r = st.columns([1.2, 2.8])
-    r5_l.markdown("<div style='padding-top:8px; font-weight:600;'>취침시간</div>", unsafe_allow_html=True)
-    t_sleep = r5_r.time_input("취침시간", value=time(23, 0), label_visibility="collapsed")
-
-    st.button("📅 맞춤 시간표 생성", type="primary", use_container_width=True)
-
-    st.markdown("---")
-    selected_meds = []
-    h_left, h_right = st.columns([3, 1])
-    h_left.markdown("#### 오늘 복용할 약 선택")
-
-    if not st.session_state.my_meds:
-        h_right.markdown("<div style='text-align:right; color:#6B7280; padding-top:6px;'>0개 선택</div>", unsafe_allow_html=True)
-        st.caption("등록된 약이 없어요.")
-    else:
-        for i, m in enumerate(st.session_state.my_meds):
-            ingr_hint = f" · {', '.join(m['ingredients'][:2])}" if m.get("ingredients") else " · 성분 미입력"
-            if st.checkbox(f"{m['name']} ({m['category']}{ingr_hint})", value=True, key=f"chk_today_{i}"):
-                selected_meds.append(m)
-        h_right.markdown(
-            f"<div style='text-align:right; color:#4EA898; font-weight:700; padding-top:6px;'>{len(selected_meds)}개 선택</div>",
-            unsafe_allow_html=True,
-        )
-
-    db_cnt_label = f"{dur_count:,}개 조합" if dur_count else "512,464개 조합"
-    st.caption(f"DUR 자료 기준일 2026-07-31 · {db_cnt_label} · 식약처 건강기능식품 병용 섭취정보 연동")
-
-    dur_warnings, supp_warnings, shifted_supp_names, missing_ingr_meds = analyze_all_interactions(selected_meds, dur_df, dur_cols)
-
-    if not selected_meds:
-        st.caption("오늘 선택한 약이 없어요.")
-    else:
-        if missing_ingr_meds:
-            st.warning(
-                f"⚠️ **주성분 미입력 항목 ({', '.join(missing_ingr_meds)})**: "
-                f"주성분이 비어 있어 해당 약물의 DUR 병용금기·중복 검사가 제한됩니다. 약 등록에서 주성분을 입력해 주세요."
-            )
-
-        if dur_warnings:
-            for w in dur_warnings:
-                st.error(f"🚨 **{w['title']}**\n\n{w['desc']}")
-        else:
-            st.success("✅ 주성분이 입력된 의약품 간 DUR 병용금기 및 동일성분 중복이 없습니다.")
-
-        if supp_warnings:
-            st.markdown("#### 🌿 건강기능식품 ↔ 의약품 병용 섭취 분석")
-            for sw in supp_warnings:
-                st.markdown(
-                    f"""
-                    <div class="supp-warn-card">
-                        <b>⚠️ {sw['title']}</b><br/>
-                        {sw['reason']}<br/>
-                        <span style="font-size:0.78rem; color:#92400E;">출처: {sw['source']}</span>
-                    </div>
-                    """,
-                    unsafe_allow_html=True,
-                )
-
-    slots_dict, ai_decisions = generate_ai_schedule(
-        selected_meds, shifted_supp_names, t_wake, t_bf, skip_bf, t_lu, skip_lu, t_dn, skip_dn, t_sleep
-    )
-
-    if ai_decisions:
-        st.markdown("#### 🤖 AI 스마트 복약 간격·시간표 추천")
-        for dec in ai_decisions:
-            st.markdown(f'<div class="ai-guide-card">{dec}</div>', unsafe_allow_html=True)
-
-    st.markdown("#### 오늘의 복용 타임라인")
-
-    for label in ["기상 직후 (공복)", "아침", "점심", "저녁", "취침 전"]:
-        slot = slots_dict[label]
-        if slot["skipped"]:
-            body_html = '<span style="color:#9CA3AF;">식사 안 함 선택</span>'
-        elif slot["items"]:
-            body_html = "".join(
-                [
-                    f'<div style="background:#E7F4F1; color:#1F2937; padding:7px 11px; border-radius:10px; margin-top:5px; font-size:0.85rem; font-weight:600;">💊 {it}</div>'
-                    for it in slot["items"]
-                ]
-            )
-        else:
-            body_html = '<span style="color:#9CA3AF; font-size:0.88rem;">배정된 제품이 없어요</span>'
-
-        st.markdown(
-            f"""
-            <div class="timeline-row">
-                <div class="timeline-dot">{slot['icon']}</div>
-                <div style="width:100%;">
-                    <div style="font-size:1.02rem; font-weight:800; color:#111827;">
-                        {label} <span style="font-weight:500; color:#6B7280; font-size:0.9rem; margin-left:6px;">{slot['time']}</span>
-                    </div>
-                    <div style="margin-top:3px;">{body_html}</div>
-                </div>
-            </div>
-            """,
-            unsafe_allow_html=True,
-        )
-
-    st.markdown(
-        """
-        <div class="disclaimer-box">
-            ℹ️ 본 서비스의 분석 결과는 참고용이며, 정확한 복약 지도는 의사·약사와 상담하세요.
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
+            final_name = edit_name.strip() or info["name"]
