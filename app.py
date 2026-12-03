@@ -3,12 +3,19 @@ import glob
 import os
 import re
 import xml.etree.ElementTree as ET
-from datetime import date, datetime, time, timedelta
+from datetime import date, datetime, time, timedelta, timezone
 from urllib.parse import unquote
 
 import pandas as pd
 import requests
 import streamlit as st
+
+KST = timezone(timedelta(hours=9))
+
+
+def now_kst() -> datetime:
+    return datetime.now(KST)
+
 
 # ==========================================================
 # 1. 여기에 공공데이터포털 일반 인증키(Decoding)를 붙여넣으세요
@@ -207,7 +214,7 @@ RX_SLOT_OPTIONS = [
 
 def load_demo_meds(base_today: date):
     """발표 시연용 4종 세트(빨강·노랑·파랑 경고 및 유통기한 7일 포함)를 내 약통에 즉시 세팅합니다."""
-    ts = datetime.now().timestamp()
+    ts = now_kst().timestamp()
     st.session_state.my_meds = [
         {
             "id": f"demo_0_록펜정_{ts}",
@@ -1053,7 +1060,7 @@ def extract_interval_hint_from_med(med: dict) -> str:
 
 
 def add_minutes(t: time, mins: int) -> str:
-    dt = datetime.combine(date.today(), t) + timedelta(minutes=mins)
+    dt = datetime.combine(now_kst().date(), t) + timedelta(minutes=mins)
     return dt.strftime("%H:%M")
 
 
@@ -1475,7 +1482,7 @@ if selected_nav != st.session_state.nav_page:
     st.session_state.nav_page = selected_nav
     st.rerun()
 
-today = date.today()
+today = now_kst().date()
 today_str = today.isoformat()
 st.session_state.adherence_checks.setdefault(today_str, {})
 today_checks = st.session_state.adherence_checks[today_str]
@@ -1772,7 +1779,7 @@ elif st.session_state.nav_page == "➕ 약 등록":
             if submitted:
                 final_name = edit_name.strip() or info["name"]
                 st.session_state.my_meds.append({
-                    "id": f"med_{len(st.session_state.my_meds)}_{final_name}_{datetime.now().timestamp()}",
+                    "id": f"med_{len(st.session_state.my_meds)}_{final_name}_{now_kst().timestamp()}",
                     "name": final_name,
                     "category": edit_cat,
                     "company": info.get("company", ""),
@@ -1961,7 +1968,7 @@ elif st.session_state.nav_page == "📅 복용 시간표":
     st.caption("내 약통에 등록된 일반의약품 전체가 표시됩니다. 아플 때만 복용하는 약은 순응률에 넣지 않고, 실제 복용 시각 기준으로 다음 복용 가능 시각과 오늘 횟수를 계산합니다.")
 
     prn_meds = [m for m in st.session_state.my_meds if m["category"] == "일반의약품"]
-    now_dt = datetime.now()
+    now_dt = now_kst()
     today_prn_logs = [
         log for log in st.session_state.prn_logs
         if datetime.fromisoformat(log["taken_at"]).date() == today
@@ -2014,7 +2021,7 @@ elif st.session_state.nav_page == "📅 복용 시간표":
                     st.session_state.prn_logs.append({
                         "med_name": pm["name"],
                         "ingredients": pm.get("ingredients", []),
-                        "taken_at": datetime.now().isoformat(),
+                        "taken_at": now_kst().isoformat(),
                     })
                     st.rerun()
 
